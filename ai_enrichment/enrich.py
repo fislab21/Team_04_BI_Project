@@ -5,7 +5,7 @@ from google.genai import types
 
 # ===== الإعدادات =====
 MODEL = "gemini-3.5-flash-lite"      # انسخ الاسم الدقيق من AI Studio
-BATCH = 20
+BATCH = 50
 PAUSE = 5                            # ثواني بين الطلبات (RPM)
 INPUT_GLOB = "input/*.csv"
 OUT = "output/ai_answers.csv"
