@@ -1,0 +1,5 @@
+﻿app_id,snapshot_date,collected_at,installs,average_score,total_ratings,total_reviews,app_version,star_1_count,star_2_count,star_3_count,star_4_count,star_5_count,source
+com.algeria.selfcare.app.android,2026-12-20,2026-12-20T18:12:02.785507+01:00,12890906,4.0937843,60852,17670,Varies with device,9377,2224,3080,4793,41372,google_play
+com.at.dz,2026-12-20,2026-12-20T18:12:11.975326+01:00,2731152,4.1883335,13745,5381,3.0.5,1809,354,663,1522,9391,google_play
+com.djezzy.internet,2026-12-20,2026-12-20T18:11:59.076474+01:00,15362114,3.9086988,145272,55313,3.0.11,29971,5259,6663,9536,93837,google_play
+dz.mobilis.mcare,2026-12-20,2026-12-20T18:12:08.116410+01:00,1495885,4.397887,2685,962,1.2.0,235,103,103,151,2088,google_play
