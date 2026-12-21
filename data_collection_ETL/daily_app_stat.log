@@ -1,0 +1,24 @@
+Traceback (most recent call last):
+  File "/home/abdou/Team_04_BI_Project/data_collection_ETL/src/etl/daily_app_stat.py", line 7, in <module>
+    from google_play_scraper import app
+ModuleNotFoundError: No module named 'google_play_scraper'
+Traceback (most recent call last):
+  File "/home/abdou/Team_04_BI_Project/data_collection_ETL/src/etl/daily_app_stat.py", line 7, in <module>
+    from google_play_scraper import app
+ModuleNotFoundError: No module named 'google_play_scraper'
+
+Starting daily statistics collection...
+
+Collecting: Djezzy
+Successfully collected: Djezzy
+Collecting: Ooredoo
+Successfully collected: Ooredoo
+Collecting: Mobilis
+Successfully collected: Mobilis
+Collecting: MY IDOOM
+Successfully collected: MY IDOOM
+
+Collection completed.
+Applications collected today: 4
+Total records in CSV: 8
+Saved to: data/raw/reviews/daily_app_statistics.csv
