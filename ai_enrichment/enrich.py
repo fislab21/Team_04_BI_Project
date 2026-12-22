@@ -63,7 +63,6 @@ def call_batch(rows):
                                            temperature=0))
     if not resp.text:
         raise ValueError("empty answer from Gemini")
-        print(f"error (attempt {attempt+1}): {e}")
     return json.loads(resp.text)
 def load_input():
     files = glob.glob(INPUT_GLOB)
@@ -94,7 +93,7 @@ def main():
                 answers = call_batch(rows)
                 break
             except Exception as e:
-                print(f"خطأ (محاولة {attempt+1}): {e}")
+                print(f"error (attempt {attempt+1}): {e}")
                 time.sleep(60 * (attempt + 1))   
 
         if answers is None:     
