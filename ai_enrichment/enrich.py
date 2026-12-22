@@ -3,19 +3,15 @@ import pandas as pd
 from google import genai
 from google.genai import types
 
-# ===== الإعدادات =====
-MODEL = "gemini-3.5-flash-lite"      # انسخ الاسم الدقيق من AI Studio
-BATCH = 50
-PAUSE = 5                            # ثواني بين الطلبات (RPM)
-INPUT_GLOB = "input/*.csv"
-OUT = "output/ai_answers.csv"
+MODEL = "gemini-3.5-flash-lite"     
+BATCH = 100      
+PAUSE = 5           
+BASE = os.path.dirname(os.path.abspath(__file__))
+INPUT_GLOB = os.path.join(BASE, "..", "data_collection_ETL", "data", "final", "final_reviews.csv")
+OUT = os.path.join(BASE, "output", "ai_answers.csv")
 
 LANGS  = {"darija_arabic", "darija_latin", "msa", "french", "english", "mixed", "unknown"}
 SENTS  = {"negative", "neutral", "positive"}
-TOPICS = {"login", "sms_code", "recharge_bundle", "network",
-          "price_offers", "crash", "customer_service",
-          "rewards_features", "general_praise", "general_complaint", "other"}  # عدّلها حسب قطاعك
-
 COLS = ["review_id", "language", "sentiment", "topics", "model_name", "created_at"]
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
@@ -66,27 +62,30 @@ def call_batch(rows):
         config=types.GenerateContentConfig(response_mime_type="application/json",
                                            temperature=0))
     if not resp.text:
-        raise ValueError("رد فارغ من Gemini")
+        raise ValueError("empty answer from Gemini")
+        print(f"error (attempt {attempt+1}): {e}")
     return json.loads(resp.text)
 def load_input():
     files = glob.glob(INPUT_GLOB)
     if not files:
-        raise SystemExit("لا توجد ملفات في input/")
+        raise SystemExit("No CSV file found: check INPUT_GLOB")
     df = pd.concat([pd.read_csv(f, dtype=str) for f in files], ignore_index=True)
-    # غيّر هذا السطر حسب أسماء أعمدة صديقك:
-    # df = df.rename(columns={"reviewId": "review_id", "text": "content"})
-    # df = df.rename(columns={"review_text": "content"})
+    df = df.rename(columns={"review_text": "content"})
     df = df[["review_id", "content"]].dropna()
-    df = df[df.content.str.strip() != ""]
-    return df.drop_duplicates("review_id")
+    df = df[df.content.str.strip() != ""].drop_duplicates("review_id")
+    return df
 
 def main():
-    os.makedirs("output", exist_ok=True)
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
     df = load_input()
-    done = pd.read_csv(OUT, dtype=str) if os.path.exists(OUT) else pd.DataFrame(columns=COLS)
+    if os.path.exists(OUT) and os.path.getsize(OUT) > 0:
+        done = pd.read_csv(OUT, dtype=str)
+    else:
+        done = pd.DataFrame(columns=COLS)
     todo = df[~df.review_id.isin(done.review_id)]
     print(f"Total: {len(df)} | Done: {len(done)} | ToDo: {len(todo)}")
 
+    fails = 0
     for i in range(0, len(todo), BATCH):
         rows = list(todo.iloc[i:i + BATCH].itertuples())
         answers = None
@@ -96,10 +95,18 @@ def main():
                 break
             except Exception as e:
                 print(f"خطأ (محاولة {attempt+1}): {e}")
-                time.sleep(15 * (attempt + 1))
-        if answers is None:
-            continue                       # يُعاد في التشغيل القادم
+                time.sleep(60 * (attempt + 1))   
 
+        if answers is None:     
+            fails += 1
+            if fails >= 8:                
+                print("Stopped: quota or network. Run again later.")
+                break
+            if fails >= 3:            
+                print("Server busy: waiting 5 minutes...")
+                time.sleep(300)
+            continue
+        fails = 0                        
         ids = {str(r.review_id) for r in rows}
         good = [{"review_id": str(a["id"]), "language": a["language"],
                  "sentiment": a["sentiment"], "topics": "|".join(a["topics"]),
