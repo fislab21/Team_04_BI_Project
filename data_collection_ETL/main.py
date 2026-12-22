@@ -10,6 +10,3 @@ extract_telecom_v2("data/raw/archive/v2")
 #scrape new Telecom reviews
 scrape_all_reviews()
 clean_reviews()
-#scrape daily app statistics
-scrape_daily_stats()
-print("Archive extraction completed.")
