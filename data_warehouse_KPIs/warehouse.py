@@ -1,23 +1,29 @@
 from __future__ import annotations
 
 import argparse
+import json
+import logging
+import shutil
+import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
 
+LOGGER = logging.getLogger("warehouse")
 ALGERIA_TZ = ZoneInfo("Africa/Algiers")
 
-APPS_CATALOG = [
+APPS_CATALOG: List[Tuple[int, str, str, str]] = [
     (1, "com.djezzy.internet", "Djezzy", "TEL"),
     (2, "com.algeria.selfcare.app.android", "My Ooredoo Algeria", "TEL"),
     (3, "dz.mobilis.mcare", "MobilisCare", "TEL"),
     (4, "com.at.dz", "MY IDOOM", "TEL"),
 ]
 
-TOPICS_CATALOG = [
+TOPICS_CATALOG: List[Tuple[int, str, str]] = [
     (1, "login", "issue"),
     (2, "sms_code", "issue"),
     (3, "recharge_bundle", "issue"),
@@ -32,220 +38,406 @@ TOPICS_CATALOG = [
     (12, "other", "other"),
 ]
 
-VALID_SENTIMENTS = {"negative", "neutral", "positive"}
+VALID_SENTIMENTS: Set[str] = {"negative", "neutral", "positive"}
+
+REVIEW_REQUIRED_COLUMNS: List[str] = [
+    "review_id",
+    "app_id",
+    "rating",
+    "review_text",
+    "likes",
+    "app_version",
+    "review_created_at",
+    "developer_reply",
+    "developer_reply_at",
+    "collected_at",
+    "source_version",
+]
+
+DAILY_INT_COLUMNS: List[str] = [
+    "installs",
+    "total_ratings",
+    "total_reviews",
+    "star_1_count",
+    "star_2_count",
+    "star_3_count",
+    "star_4_count",
+    "star_5_count",
+]
 
 
-def parse_timestamp_series(series: pd.Series) -> pd.Series:
-    """يدعم صيغ التاريخ المختلفة (ISO، DD/MM/YYYY، Unix epoch) ويعيدها بتوقيت الجزائر."""
-    s = series.astype("string").str.strip()
-    numeric_mask = s.str.fullmatch(r"\d{9,13}", na=False)
-
-    parsed = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns, Africa/Algiers]")
-
-    if numeric_mask.any():
-        num_vals = pd.to_numeric(s[numeric_mask], errors="coerce")
-        sec_vals = num_vals.where(num_vals < 10**11, num_vals / 1000.0)
-        dt_num = pd.to_datetime(sec_vals, unit="s", utc=True, errors="coerce").dt.tz_convert(ALGERIA_TZ)
-        parsed.loc[numeric_mask] = dt_num
-
-    rem_mask = ~numeric_mask
-    if rem_mask.any():
-        rem_s = s[rem_mask]
-        dt_dmy = pd.to_datetime(rem_s, format="%d/%m/%Y %H:%M:%S", errors="coerce")
-        dt_dmy = dt_dmy.dt.tz_localize(ALGERIA_TZ, nonexistent="shift_forward", ambiguous="NaT")
-
-        missing_mask = dt_dmy.isna()
-        dt_iso = pd.Series(pd.NaT, index=rem_s.index, dtype="datetime64[ns, Africa/Algiers]")
-        if missing_mask.any():
-            dt_utc = pd.to_datetime(rem_s[missing_mask], format="ISO8601", errors="coerce", utc=True)
-            still_na = dt_utc.isna()
-            if still_na.any():
-                fallback_vals = [
-                    pd.to_datetime(val, errors="coerce", utc=True) if pd.notna(val) else pd.NaT
-                    for val in rem_s[missing_mask][still_na]
-                ]
-                dt_utc.loc[still_na] = pd.to_datetime(fallback_vals, utc=True, errors="coerce")
-            dt_iso.loc[missing_mask] = dt_utc.dt.tz_convert(ALGERIA_TZ)
-
-        dt_combined = dt_dmy.combine_first(dt_iso)
-        parsed.loc[rem_mask] = dt_combined
-
-    return parsed.dt.tz_localize(None)
+@dataclass
+class LoadSummary:
+    db_path: Path
+    review_sources: List[Path]
+    daily_stats_source: Optional[Path]
+    ai_answers_source: Optional[Path]
+    raw_review_rows: int = 0
+    clean_review_rows: int = 0
+    ai_total_rows: int = 0
+    ai_matched_rows: int = 0
+    bridge_rows_input: int = 0
+    daily_stats_loaded: int = 0
+    fact_reviews_total: int = 0
+    fact_daily_total: int = 0
+    bridge_total: int = 0
 
 
-def resolve_existing_path(candidates: List[Path]) -> Optional[Path]:
-    for p in candidates:
-        if p.exists() and p.is_file():
-            return p
+def configure_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def resolve_existing_path(candidates: Sequence[Path]) -> Optional[Path]:
+    for candidate in candidates:
+        if candidate.exists() and candidate.is_file():
+            return candidate.resolve()
     return None
 
 
+def discover_default_sources(repo_root: Path) -> Tuple[List[Path], Optional[Path], Optional[Path]]:
+    etl_dir = repo_root / "data_collection_ETL"
+    ai_dir = repo_root / "ai_enrichment"
+
+    # ملفان من الجزء الأول: final_reviews.csv (النهائي) + new_reviews.csv
+    final_review = resolve_existing_path(
+        [
+            etl_dir / "data/final/final_reviews.csv",
+            etl_dir / "data/extracted/final_reviews.csv",
+            etl_dir / "data/extracted/v2_reviews_raw.csv",
+        ]
+    )
+    new_review = resolve_existing_path(
+        [
+            etl_dir / "data/reviews/new_reviews.csv",
+            etl_dir / "data/raw/reviews/new_reviews.csv",
+            etl_dir / "data/extracted/new_reviews.csv",
+        ]
+    )
+    review_sources: List[Path] = []
+    for p in (final_review, new_review):
+        if p is not None and p not in review_sources:
+            review_sources.append(p)
+
+    # احتياطي إضافي إذا لم يتوفر final_reviews.csv
+    if final_review is None:
+        v1_review = resolve_existing_path([etl_dir / "data/extracted/v1_reviews_raw.csv"])
+        if v1_review is not None and v1_review not in review_sources:
+            review_sources.insert(0, v1_review)
+
+    daily_stats = resolve_existing_path(
+        [
+            etl_dir / "data/reviews/daily_app_statistics.csv",
+            etl_dir / "data/raw/reviews/daily_app_statistics.csv",
+        ]
+    )
+
+    # ملف الجزء الثاني: ai_answers.csv
+    ai_answers = resolve_existing_path(
+        [
+            ai_dir / "output/ai_answers.csv",
+            ai_dir / "ai_answers.csv",
+        ]
+    )
+    return review_sources, daily_stats, ai_answers
+
+
+def parse_timestamp_series(series: pd.Series) -> pd.Series:
+    """
+    يحول سلاسل التاريخ (Unix seconds/ms، DD/MM/YYYY HH:MM:SS، ISO8601)
+    إلى توقيت Africa/Algiers ثم يعيدها كـ naive datetime64[ns] دون أخطاء دمج.
+    """
+    if series.empty:
+        return pd.Series([], index=series.index, dtype="datetime64[ns]")
+
+    s = series.astype("string").str.strip()
+    numeric_mask = s.str.fullmatch(r"\d{9,13}", na=False).fillna(False)
+    result = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+
+    if numeric_mask.any():
+        num_vals = pd.to_numeric(s.loc[numeric_mask], errors="coerce")
+        sec_vals = num_vals.where(num_vals < 10**11, num_vals / 1000.0)
+        dt_num = pd.to_datetime(sec_vals, unit="s", utc=True, errors="coerce")
+        dt_num_naive = dt_num.dt.tz_convert(ALGERIA_TZ).dt.tz_localize(None)
+        result.loc[numeric_mask] = pd.to_datetime(dt_num_naive, errors="coerce").to_numpy()
+
+    rem_mask = ~numeric_mask
+    if rem_mask.any():
+        rem_s = s.loc[rem_mask]
+
+        # 1) محاولة صيغة اليوم/الشهر/السنة
+        dt_dmy = pd.to_datetime(rem_s, format="%d/%m/%Y %H:%M:%S", errors="coerce")
+        dt_dmy_tz = dt_dmy.dt.tz_localize(
+            ALGERIA_TZ, nonexistent="shift_forward", ambiguous="NaT"
+        )
+        dt_dmy_naive = dt_dmy_tz.dt.tz_localize(None)
+
+        # 2) محاولة صيغة ISO8601 للباقي غير المفسر
+        missing_mask = dt_dmy.isna()
+        dt_iso_naive = pd.Series(pd.NaT, index=rem_s.index, dtype="datetime64[ns]")
+        if missing_mask.any():
+            dt_utc = pd.to_datetime(
+                rem_s.loc[missing_mask], format="ISO8601", errors="coerce", utc=True
+            )
+            dt_iso_conv = dt_utc.dt.tz_convert(ALGERIA_TZ).dt.tz_localize(None)
+            dt_iso_naive.loc[missing_mask] = pd.to_datetime(dt_iso_conv, errors="coerce").to_numpy()
+
+        combined_naive = dt_dmy_naive.combine_first(dt_iso_naive)
+        result.loc[rem_mask] = pd.to_datetime(combined_naive, errors="coerce").to_numpy()
+
+    return pd.to_datetime(result, errors="coerce")
+
+
+def read_csv_safe(path: Path) -> pd.DataFrame:
+    for enc in ("utf-8-sig", "utf-8", "cp1256", "latin1"):
+        try:
+            return pd.read_csv(path, dtype=str, encoding=enc, low_memory=False)
+        except UnicodeDecodeError:
+            continue
+    return pd.read_csv(path, dtype=str, encoding="utf-8", errors="replace", low_memory=False)
+
+
 def init_database(con: duckdb.DuckDBPyConnection, schema_path: Path) -> None:
-    sql = schema_path.read_text(encoding="utf-8")
-    con.execute(sql)
+    if not schema_path.exists():
+        raise FileNotFoundError(f"Schema file not found: {schema_path}")
+    con.execute(schema_path.read_text(encoding="utf-8"))
 
     con.executemany(
         """
         INSERT INTO dim_app (app_key, app_id, app_name, sector)
         VALUES (?, ?, ?, ?)
-        ON CONFLICT (app_id) DO UPDATE SET
-            app_name = EXCLUDED.app_name,
-            sector = EXCLUDED.sector
+        ON CONFLICT (app_id) DO NOTHING
         """,
         APPS_CATALOG,
     )
-
     con.executemany(
         """
         INSERT INTO dim_topic (topic_key, topic_name, topic_category)
         VALUES (?, ?, ?)
-        ON CONFLICT (topic_name) DO UPDATE SET
-            topic_category = EXCLUDED.topic_category
+        ON CONFLICT (topic_name) DO NOTHING
         """,
         TOPICS_CATALOG,
     )
 
 
-def upsert_dim_date(con: duckdb.DuckDBPyConnection, dates: pd.Series) -> None:
-    clean_dates = pd.to_datetime(dates, errors="coerce").dropna().dt.normalize().unique()
-    if len(clean_dates) == 0:
+def upsert_dim_date(con: duckdb.DuckDBPyConnection, dates: Iterable[pd.Timestamp]) -> None:
+    dt_series = pd.to_datetime(pd.Series(list(dates)), errors="coerce").dropna()
+    if dt_series.empty:
         return
 
-    rows = []
-    for d in clean_dates:
-        ts = pd.Timestamp(d)
-        date_key = int(ts.strftime("%Y%m%d"))
-        rows.append((date_key, ts.date(), int(ts.year), int(ts.month), ts.strftime("%B"), int(ts.day)))
-
+    unique_days = sorted({d.date() for d in dt_series})
+    rows = [
+        (
+            int(day.strftime("%Y%m%d")),
+            day,
+            int(day.year),
+            int(day.month),
+            pd.Timestamp(day).strftime("%B"),
+            int(day.day),
+        )
+        for day in unique_days
+    ]
     df_dates = pd.DataFrame(
         rows, columns=["date_key", "full_date", "year", "month", "month_name", "day"]
     )
-    con.register("tmp_dates", df_dates)
-    con.execute(
-        """
-        INSERT INTO dim_date (date_key, full_date, year, month, month_name, day)
-        SELECT date_key, full_date, year, month, month_name, day
-        FROM tmp_dates
-        ON CONFLICT (date_key) DO NOTHING
-        """
-    )
-    con.unregister("tmp_dates")
+    con.register("tmp_dim_date", df_dates)
+    try:
+        con.execute(
+            """
+            INSERT INTO dim_date (date_key, full_date, year, month, month_name, day)
+            SELECT date_key, full_date, year, month, month_name, day
+            FROM tmp_dim_date
+            ON CONFLICT (date_key) DO NOTHING
+            """
+        )
+    finally:
+        con.unregister("tmp_dim_date")
 
 
-def load_reviews_sources(review_paths: List[Path]) -> pd.DataFrame:
+def normalize_review_frame(df: pd.DataFrame, source_label: str) -> pd.DataFrame:
+    out = df.copy()
+    rename_map = {}
+    if "content" in out.columns and "review_text" not in out.columns:
+        rename_map["content"] = "review_text"
+    if "score" in out.columns and "rating" not in out.columns:
+        rename_map["score"] = "rating"
+    if "at" in out.columns and "review_created_at" not in out.columns:
+        rename_map["at"] = "review_created_at"
+    if "thumbsUpCount" in out.columns and "likes" not in out.columns:
+        rename_map["thumbsUpCount"] = "likes"
+    if "reviewCreatedVersion" in out.columns and "app_version" not in out.columns:
+        rename_map["reviewCreatedVersion"] = "app_version"
+    if "replyContent" in out.columns and "developer_reply" not in out.columns:
+        rename_map["replyContent"] = "developer_reply"
+    if "repliedAt" in out.columns and "developer_reply_at" not in out.columns:
+        rename_map["repliedAt"] = "developer_reply_at"
+    if rename_map:
+        out = out.rename(columns=rename_map)
+
+    for col in REVIEW_REQUIRED_COLUMNS:
+        if col not in out.columns:
+            out[col] = pd.NA
+
+    out["source_version"] = out["source_version"].fillna(source_label)
+    return out
+
+
+def load_reviews_sources(review_paths: Sequence[Path]) -> Tuple[pd.DataFrame, int]:
     frames: List[pd.DataFrame] = []
+    raw_rows = 0
+
     for path in review_paths:
         if not path.exists():
+            LOGGER.warning("Review source not found, skipping: %s", path)
             continue
-        df = pd.read_csv(path, dtype=str)
+        df = read_csv_safe(path)
         if df.empty:
             continue
-        frames.append(df)
+        raw_rows += len(df)
+        frames.append(normalize_review_frame(df, path.stem))
 
     if not frames:
-        return pd.DataFrame()
+        return pd.DataFrame(), raw_rows
 
     combined = pd.concat(frames, ignore_index=True)
-
-    for col in [
-        "review_id",
-        "app_id",
-        "rating",
-        "review_text",
-        "likes",
-        "app_version",
-        "review_created_at",
-        "developer_reply",
-        "developer_reply_at",
-        "collected_at",
-        "source_version",
-    ]:
-        if col not in combined.columns:
-            combined[col] = pd.NA
+    valid_apps = {app_id for _, app_id, _, _ in APPS_CATALOG}
 
     combined["review_id"] = combined["review_id"].astype("string").str.strip()
     combined["app_id"] = combined["app_id"].astype("string").str.strip()
     combined["review_text"] = combined["review_text"].astype("string").fillna("").str.strip()
+    combined["rating_num"] = pd.to_numeric(combined["rating"], errors="coerce")
 
-    combined = combined[
+    mask = (
         combined["review_id"].notna()
         & (combined["review_id"] != "")
-        & combined["app_id"].isin({a[1] for a in APPS_CATALOG})
+        & combined["app_id"].isin(valid_apps)
         & (combined["review_text"] != "")
-    ].copy()
+        & combined["rating_num"].between(1, 5)
+    )
+    combined = combined.loc[mask].copy()
+    if combined.empty:
+        return pd.DataFrame(), raw_rows
 
-    combined["rating"] = pd.to_numeric(combined["rating"], errors="coerce")
-    combined = combined[combined["rating"].between(1, 5)].copy()
-    combined["rating"] = combined["rating"].astype(int)
-
-    combined["likes"] = pd.to_numeric(combined["likes"], errors="coerce").fillna(0).astype(int)
+    combined["rating"] = combined["rating_num"].astype(int)
+    combined["likes"] = (
+        pd.to_numeric(combined["likes"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    )
     combined["review_created_at_dt"] = parse_timestamp_series(combined["review_created_at"])
-    combined = combined[combined["review_created_at_dt"].notna()].copy()
+    combined = combined.loc[combined["review_created_at_dt"].notna()].copy()
+    if combined.empty:
+        return pd.DataFrame(), raw_rows
 
     combined["developer_reply_at_dt"] = parse_timestamp_series(combined["developer_reply_at"])
     combined["collected_at_dt"] = parse_timestamp_series(combined["collected_at"])
-
     combined["_sort_ts"] = combined["collected_at_dt"].fillna(combined["review_created_at_dt"])
-    combined = combined.sort_values("_sort_ts").drop_duplicates(subset=["review_id"], keep="last")
 
-    return combined
+    deduped = (
+        combined.sort_values("_sort_ts", kind="mergesort")
+        .drop_duplicates(subset=["review_id"], keep="last")
+        .reset_index(drop=True)
+    )
+    return deduped, raw_rows
 
 
-def upsert_reviews_and_ai(
+def parse_topics_column(series: pd.Series) -> List[List[str]]:
+    parsed: List[List[str]] = []
+    for raw in series.tolist():
+        if raw is None or (isinstance(raw, float) and pd.isna(raw)) or pd.isna(raw):
+            parsed.append([])
+            continue
+        text = str(raw).strip()
+        if not text:
+            parsed.append([])
+            continue
+        if text.startswith("["):
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, list):
+                    parsed.append([str(x).strip() for x in loaded if str(x).strip()])
+                    continue
+            except Exception:
+                pass
+        sep = "|" if "|" in text else ","
+        parsed.append([part.strip() for part in text.split(sep) if part.strip()])
+    return parsed
+
+
+def load_ai_answers(ai_path: Optional[Path]) -> Tuple[pd.DataFrame, int]:
+    if ai_path is None or not ai_path.exists():
+        return pd.DataFrame(), 0
+
+    ai_df = read_csv_safe(ai_path)
+    total_rows = len(ai_df)
+    if ai_df.empty or "review_id" not in ai_df.columns:
+        return pd.DataFrame(), total_rows
+
+    ai_df["review_id"] = ai_df["review_id"].astype("string").str.strip()
+    ai_df = ai_df.loc[ai_df["review_id"].notna() & (ai_df["review_id"] != "")].copy()
+
+    if "sentiment" in ai_df.columns:
+        s_clean = ai_df["sentiment"].astype("string").str.strip().str.lower()
+        ai_df["sentiment"] = s_clean.where(s_clean.isin(VALID_SENTIMENTS), pd.NA)
+    else:
+        ai_df["sentiment"] = pd.NA
+
+    if "created_at" in ai_df.columns:
+        ai_df["ai_created_at_dt"] = parse_timestamp_series(ai_df["created_at"])
+    elif "ai_created_at" in ai_df.columns:
+        ai_df["ai_created_at_dt"] = parse_timestamp_series(ai_df["ai_created_at"])
+    else:
+        ai_df["ai_created_at_dt"] = pd.NaT
+
+    for col in ("language", "topics", "model_name"):
+        if col not in ai_df.columns:
+            ai_df[col] = pd.NA
+
+    ai_df = ai_df.drop_duplicates(subset=["review_id"], keep="last").reset_index(drop=True)
+    return ai_df[["review_id", "language", "sentiment", "topics", "model_name", "ai_created_at_dt"]], total_rows
+
+
+def load_reviews_and_ai(
     con: duckdb.DuckDBPyConnection,
     reviews_df: pd.DataFrame,
     ai_path: Optional[Path],
-) -> Dict[str, int]:
-    summary = {"reviews_upserted": 0, "ai_rows_matched": 0, "bridge_rows_inserted": 0}
+    summary: LoadSummary,
+) -> None:
     if reviews_df.empty:
-        return summary
+        return
 
     app_map = {app_id: app_key for app_key, app_id, _, _ in APPS_CATALOG}
     df = reviews_df.copy()
-    df["app_key"] = df["app_id"].map(app_map)
+    df["app_key"] = df["app_id"].map(app_map).astype(int)
     df["date_key"] = df["review_created_at_dt"].dt.strftime("%Y%m%d").astype(int)
-
     upsert_dim_date(con, df["review_created_at_dt"])
 
-    df["language"] = pd.NA
-    df["sentiment"] = pd.NA
-    df["topics_raw"] = pd.NA
-    df["model_name"] = pd.NA
-    df["ai_created_at_dt"] = pd.NaT
+    ai_df, ai_total_rows = load_ai_answers(ai_path)
+    summary.ai_total_rows = ai_total_rows
 
-    if ai_path and ai_path.exists():
-        ai_df = pd.read_csv(ai_path, dtype=str)
-        if not ai_df.empty and "review_id" in ai_df.columns:
-            ai_df["review_id"] = ai_df["review_id"].astype("string").str.strip()
-            ai_df = ai_df.drop_duplicates(subset=["review_id"], keep="last")
-            if "sentiment" in ai_df.columns:
-                ai_df.loc[~ai_df["sentiment"].isin(VALID_SENTIMENTS), "sentiment"] = pd.NA
-            if "created_at" in ai_df.columns:
-                ai_df["ai_created_at_dt"] = parse_timestamp_series(ai_df["created_at"])
-            else:
-                ai_df["ai_created_at_dt"] = pd.NaT
-
-            ai_cols = ["review_id"]
-            for c in ["language", "sentiment", "topics", "model_name", "ai_created_at_dt"]:
-                if c not in ai_df.columns:
-                    ai_df[c] = pd.NA
-                ai_cols.append(c)
-
-            ai_sub = ai_df[ai_cols].rename(columns={"topics": "topics_raw"})
-            df = df.drop(columns=["language", "sentiment", "topics_raw", "model_name", "ai_created_at_dt"])
-            df = df.merge(ai_sub, on="review_id", how="left")
-            summary["ai_rows_matched"] = int(df["sentiment"].notna().sum())
+    if not ai_df.empty:
+        ai_renamed = ai_df.rename(columns={"topics": "topics_raw"})
+        df = df.merge(ai_renamed, on="review_id", how="left")
+        summary.ai_matched_rows = int(df["sentiment"].notna().sum())
+    else:
+        df["language"] = pd.NA
+        df["sentiment"] = pd.NA
+        df["topics_raw"] = pd.NA
+        df["model_name"] = pd.NA
+        df["ai_created_at_dt"] = pd.NaT
 
     now_algeria = pd.Timestamp.now(tz=ALGERIA_TZ).tz_localize(None)
 
     fact_payload = pd.DataFrame(
         {
-            "review_id": df["review_id"],
+            "review_id": df["review_id"].astype("string"),
             "app_key": df["app_key"].astype(int),
             "date_key": df["date_key"].astype(int),
             "review_created_at": df["review_created_at_dt"],
             "rating": df["rating"].astype(int),
-            "review_text": df["review_text"],
+            "review_text": df["review_text"].astype("string"),
             "likes": df["likes"].astype(int),
             "app_version": df["app_version"].astype("string"),
             "developer_reply": df["developer_reply"].astype("string"),
@@ -260,104 +452,88 @@ def upsert_reviews_and_ai(
         }
     )
 
-    con.register("tmp_reviews", fact_payload)
-    con.execute(
-        """
-        INSERT INTO fact_reviews (
-            review_id, app_key, date_key, review_created_at, rating, review_text,
-            likes, app_version, developer_reply, developer_reply_at, source_version,
-            collected_at, language, sentiment, model_name, ai_created_at, updated_at
-        )
-        SELECT
-            review_id, app_key, date_key, review_created_at, rating, review_text,
-            likes, app_version, developer_reply, developer_reply_at, source_version,
-            collected_at, language, sentiment, model_name, ai_created_at, updated_at
-        FROM tmp_reviews
-        ON CONFLICT (review_id) DO UPDATE SET
-            rating = EXCLUDED.rating,
-            review_text = EXCLUDED.review_text,
-            likes = EXCLUDED.likes,
-            app_version = COALESCE(EXCLUDED.app_version, fact_reviews.app_version),
-            developer_reply = COALESCE(EXCLUDED.developer_reply, fact_reviews.developer_reply),
-            developer_reply_at = COALESCE(EXCLUDED.developer_reply_at, fact_reviews.developer_reply_at),
-            collected_at = COALESCE(EXCLUDED.collected_at, fact_reviews.collected_at),
-            language = COALESCE(EXCLUDED.language, fact_reviews.language),
-            sentiment = COALESCE(EXCLUDED.sentiment, fact_reviews.sentiment),
-            model_name = COALESCE(EXCLUDED.model_name, fact_reviews.model_name),
-            ai_created_at = COALESCE(EXCLUDED.ai_created_at, fact_reviews.ai_created_at),
-            updated_at = EXCLUDED.updated_at
-        """
-    )
-    con.unregister("tmp_reviews")
-    summary["reviews_upserted"] = len(fact_payload)
-
-    topic_map = {name: key for key, name, _ in TOPICS_CATALOG}
-    bridge_rows = []
-    for row in df[["review_id", "topics_raw"]].itertuples(index=False):
-        if pd.isna(row.topics_raw) or not str(row.topics_raw).strip():
-            continue
-        for raw_topic in str(row.topics_raw).split("|"):
-            t = raw_topic.strip()
-            if t in topic_map:
-                bridge_rows.append((str(row.review_id), topic_map[t]))
-
-    if bridge_rows:
-        df_bridge = pd.DataFrame(bridge_rows, columns=["review_id", "topic_key"]).drop_duplicates()
-        con.register("tmp_bridge", df_bridge)
+    con.register("tmp_fact_reviews", fact_payload)
+    try:
         con.execute(
             """
-            INSERT INTO bridge_review_topic (review_id, topic_key)
-            SELECT review_id, topic_key
-            FROM tmp_bridge
-            ON CONFLICT (review_id, topic_key) DO NOTHING
+            INSERT INTO fact_reviews (
+                review_id, app_key, date_key, review_created_at, rating, review_text,
+                likes, app_version, developer_reply, developer_reply_at, source_version,
+                collected_at, language, sentiment, model_name, ai_created_at, updated_at
+            )
+            SELECT
+                review_id, app_key, date_key, review_created_at, rating, review_text,
+                likes, app_version, developer_reply, developer_reply_at, source_version,
+                collected_at, language, sentiment, model_name, ai_created_at, updated_at
+            FROM tmp_fact_reviews
+            ON CONFLICT (review_id) DO NOTHING
             """
         )
-        con.unregister("tmp_bridge")
-        summary["bridge_rows_inserted"] = len(df_bridge)
+    finally:
+        con.unregister("tmp_fact_reviews")
 
-    return summary
+    summary.clean_review_rows = len(fact_payload)
+
+    topic_map = {name: key for key, name, _ in TOPICS_CATALOG}
+    parsed_lists = parse_topics_column(df["topics_raw"])
+    bridge_pairs: List[Tuple[str, int]] = []
+    for review_id, topics in zip(df["review_id"].tolist(), parsed_lists):
+        for topic_name in topics:
+            t_key = topic_map.get(topic_name)
+            if t_key is not None:
+                bridge_pairs.append((str(review_id), t_key))
+
+    if bridge_pairs:
+        df_bridge = pd.DataFrame(bridge_pairs, columns=["review_id", "topic_key"]).drop_duplicates()
+        con.register("tmp_bridge", df_bridge)
+        try:
+            con.execute(
+                """
+                INSERT INTO bridge_review_topic (review_id, topic_key)
+                SELECT review_id, topic_key
+                FROM tmp_bridge
+                ON CONFLICT (review_id, topic_key) DO NOTHING
+                """
+            )
+        finally:
+            con.unregister("tmp_bridge")
+        summary.bridge_rows_input = len(df_bridge)
 
 
-def upsert_daily_figures(con: duckdb.DuckDBPyConnection, stats_path: Optional[Path]) -> int:
-    if not stats_path or not stats_path.exists():
+def load_daily_figures(con: duckdb.DuckDBPyConnection, stats_path: Optional[Path]) -> int:
+    if stats_path is None or not stats_path.exists():
         return 0
 
-    df = pd.read_csv(stats_path, dtype=str)
+    df = read_csv_safe(stats_path)
     if df.empty:
         return 0
 
     app_map = {app_id: app_key for app_key, app_id, _, _ in APPS_CATALOG}
     df["app_id"] = df["app_id"].astype("string").str.strip()
-    df = df[df["app_id"].isin(app_map)].copy()
+    df = df.loc[df["app_id"].isin(app_map)].copy()
+    if df.empty:
+        return 0
+
     df["app_key"] = df["app_id"].map(app_map).astype(int)
+    df["snapshot_dt"] = parse_timestamp_series(df["snapshot_date"])
+    df = df.loc[df["snapshot_dt"].notna()].copy()
+    if df.empty:
+        return 0
 
-    df["snapshot_dt"] = pd.to_datetime(df["snapshot_date"], errors="coerce")
-    df = df[df["snapshot_dt"].notna()].copy()
     df["date_key"] = df["snapshot_dt"].dt.strftime("%Y%m%d").astype(int)
-    df["collected_at_dt"] = parse_timestamp_series(df["collected_at"])
-
     upsert_dim_date(con, df["snapshot_dt"])
 
-    for col in [
-        "installs",
-        "total_ratings",
-        "total_reviews",
-        "star_1_count",
-        "star_2_count",
-        "star_3_count",
-        "star_4_count",
-        "star_5_count",
-    ]:
-        df[col] = pd.to_numeric(df.get(col), errors="coerce").astype("Int64")
-
-    df["average_score"] = pd.to_numeric(df.get("average_score"), errors="coerce")
+    for col in DAILY_INT_COLUMNS:
+        if col not in df.columns:
+            df[col] = pd.NA
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
 
     payload = pd.DataFrame(
         {
-            "app_key": df["app_key"],
-            "date_key": df["date_key"],
+            "app_key": df["app_key"].astype(int),
+            "date_key": df["date_key"].astype(int),
             "installs": df["installs"],
-            "average_score": df["average_score"],
+            "average_score": pd.to_numeric(df.get("average_score"), errors="coerce"),
             "total_ratings": df["total_ratings"],
             "total_reviews": df["total_reviews"],
             "app_version": df.get("app_version", pd.NA),
@@ -367,104 +543,126 @@ def upsert_daily_figures(con: duckdb.DuckDBPyConnection, stats_path: Optional[Pa
             "star_4_count": df["star_4_count"],
             "star_5_count": df["star_5_count"],
             "source": df.get("source", "google_play"),
-            "collected_at": df["collected_at_dt"],
+            "collected_at": parse_timestamp_series(df.get("collected_at", pd.Series(dtype=str))),
         }
     ).drop_duplicates(subset=["app_key", "date_key"], keep="last")
 
     con.register("tmp_daily", payload)
-    con.execute(
-        """
-        INSERT INTO fact_daily_figures (
-            app_key, date_key, installs, average_score, total_ratings, total_reviews,
-            app_version, star_1_count, star_2_count, star_3_count, star_4_count,
-            star_5_count, source, collected_at
+    try:
+        con.execute(
+            """
+            INSERT INTO fact_daily_figures (
+                app_key, date_key, installs, average_score, total_ratings, total_reviews,
+                app_version, star_1_count, star_2_count, star_3_count, star_4_count,
+                star_5_count, source, collected_at
+            )
+            SELECT
+                app_key, date_key, installs, average_score, total_ratings, total_reviews,
+                app_version, star_1_count, star_2_count, star_3_count, star_4_count,
+                star_5_count, source, collected_at
+            FROM tmp_daily
+            ON CONFLICT (app_key, date_key) DO NOTHING
+            """
         )
-        SELECT
-            app_key, date_key, installs, average_score, total_ratings, total_reviews,
-            app_version, star_1_count, star_2_count, star_3_count, star_4_count,
-            star_5_count, source, collected_at
-        FROM tmp_daily
-        ON CONFLICT (app_key, date_key) DO UPDATE SET
-            installs = EXCLUDED.installs,
-            average_score = EXCLUDED.average_score,
-            total_ratings = EXCLUDED.total_ratings,
-            total_reviews = EXCLUDED.total_reviews,
-            app_version = EXCLUDED.app_version,
-            star_1_count = EXCLUDED.star_1_count,
-            star_2_count = EXCLUDED.star_2_count,
-            star_3_count = EXCLUDED.star_3_count,
-            star_4_count = EXCLUDED.star_4_count,
-            star_5_count = EXCLUDED.star_5_count,
-            source = EXCLUDED.source,
-            collected_at = EXCLUDED.collected_at
-        """
-    )
-    con.unregister("tmp_daily")
+    finally:
+        con.unregister("tmp_daily")
+
     return len(payload)
 
 
-def main() -> None:
-    repo_root = Path(__file__).resolve().parent.parent
-    dwh_dir = Path(__file__).resolve().parent
+def print_summary(summary: LoadSummary) -> None:
+    print("--- Warehouse Load Summary ---")
+    print(f"DB Path               : {summary.db_path}")
+    print(f"Review Sources        : {[str(p) for p in summary.review_sources]}")
+    print(f"Daily Stats Source    : {summary.daily_stats_source or 'Not found'}")
+    print(
+        f"AI Answers Source     : {summary.ai_answers_source or 'Not found'} "
+        f"(rows={summary.ai_total_rows})"
+    )
+    print(f"Raw Review Rows       : {summary.raw_review_rows}")
+    print(f"Reviews Loaded        : {summary.clean_review_rows}")
+    print(f"AI Matched Rows       : {summary.ai_matched_rows}")
+    print(f"Bridge Rows Input     : {summary.bridge_rows_input}")
+    print(f"Daily Stats Loaded    : {summary.daily_stats_loaded}")
+    print(
+        f"Totals in DB          : fact_reviews={summary.fact_reviews_total}, "
+        f"fact_daily_figures={summary.fact_daily_total}, bridge_review_topic={summary.bridge_total}"
+    )
 
-    parser = argparse.ArgumentParser(description="Load & incrementally update DZ Digital Pulse DuckDB warehouse.")
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    dwh_dir = Path(__file__).resolve().parent
+    repo_root = dwh_dir.parent
+
+    parser = argparse.ArgumentParser(description="Build DZ Digital Pulse DuckDB warehouse.")
     parser.add_argument("--db", type=Path, default=dwh_dir / "dz_digital_pulse.duckdb")
     parser.add_argument("--schema", type=Path, default=dwh_dir / "schema.sql")
     parser.add_argument("--reviews", type=Path, nargs="*", default=None)
     parser.add_argument("--daily-stats", type=Path, default=None)
     parser.add_argument("--ai-answers", type=Path, default=None)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Write directly to --db instead of atomic temporary rebuild.",
+    )
+    parser.add_argument("--verbose", action="store_true")
+    return parser.parse_args(argv)
 
-    etl_dir = repo_root / "data_collection_ETL"
 
-    default_reviews = [
-        p
-        for p in [
-            resolve_existing_path([
-                etl_dir / "data" / "extracted" / "v2_reviews_raw.csv",
-            ]),
-            resolve_existing_path([
-                etl_dir / "data" / "reviews" / "new_reviews.csv",
-                etl_dir / "data" / "raw" / "reviews" / "new_reviews.csv",
-            ]),
-        ]
-        if p is not None
-    ]
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    configure_logging(args.verbose)
 
-    review_paths = args.reviews if args.reviews is not None else default_reviews
-    stats_path = args.daily_stats or resolve_existing_path([
-        etl_dir / "data" / "reviews" / "daily_app_statistics.csv",
-        etl_dir / "data" / "raw" / "reviews" / "daily_app_statistics.csv",
-    ])
-    ai_path = args.ai_answers or resolve_existing_path([
-        repo_root / "ai_enrichment" / "output" / "ai_answers.csv",
-        repo_root / "ai_enrichment" / "ai_answers.csv",
-    ])
+    dwh_dir = Path(__file__).resolve().parent
+    repo_root = dwh_dir.parent
 
-    con = duckdb.connect(str(args.db))
+    default_reviews, default_stats, default_ai = discover_default_sources(repo_root)
+    review_sources = args.reviews if args.reviews is not None else default_reviews
+    stats_source = args.daily_stats if args.daily_stats is not None else default_stats
+    ai_source = args.ai_answers if args.ai_answers is not None else default_ai
+
+    target_db = args.db.resolve()
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+
+    build_db = target_db if args.in_place else target_db.with_suffix(".building.duckdb")
+    if not args.in_place and build_db.exists():
+        build_db.unlink()
+
+    summary = LoadSummary(
+        db_path=target_db,
+        review_sources=[Path(p).resolve() for p in review_sources],
+        daily_stats_source=Path(stats_source).resolve() if stats_source else None,
+        ai_answers_source=Path(ai_source).resolve() if ai_source else None,
+    )
+
+    con = duckdb.connect(str(build_db))
     try:
-        init_database(con, args.schema)
-        reviews_df = load_reviews_sources(review_paths)
-        rev_summary = upsert_reviews_and_ai(con, reviews_df, ai_path)
-        daily_count = upsert_daily_figures(con, stats_path)
+        init_database(con, args.schema.resolve())
+        reviews_df, raw_rows = load_reviews_sources(summary.review_sources)
+        summary.raw_review_rows = raw_rows
+        load_reviews_and_ai(con, reviews_df, summary.ai_answers_source, summary)
+        summary.daily_stats_loaded = load_daily_figures(con, summary.daily_stats_source)
 
-        total_reviews = con.execute("SELECT COUNT(*) FROM fact_reviews").fetchone()[0]
-        total_daily = con.execute("SELECT COUNT(*) FROM fact_daily_figures").fetchone()[0]
-        total_bridge = con.execute("SELECT COUNT(*) FROM bridge_review_topic").fetchone()[0]
-
-        print("=== Warehouse Load Summary ===")
-        print(f"DB Path            : {args.db}")
-        print(f"Review Sources     : {[str(p) for p in review_paths]}")
-        print(f"Daily Stats Source : {stats_path}")
-        print(f"AI Answers Source  : {ai_path if ai_path and ai_path.exists() else 'Not found (AI fields kept NULL)'}")
-        print(f"Reviews Upserted   : {rev_summary['reviews_upserted']}")
-        print(f"AI Matched Rows    : {rev_summary['ai_rows_matched']}")
-        print(f"Bridge Rows Input  : {rev_summary['bridge_rows_inserted']}")
-        print(f"Daily Stats Loaded : {daily_count}")
-        print(f"Totals in DB       : fact_reviews={total_reviews}, fact_daily_figures={total_daily}, bridge_review_topic={total_bridge}")
+        totals = con.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM fact_reviews),
+                (SELECT COUNT(*) FROM fact_daily_figures),
+                (SELECT COUNT(*) FROM bridge_review_topic)
+            """
+        ).fetchone()
+        summary.fact_reviews_total = int(totals[0])
+        summary.fact_daily_total = int(totals[1])
+        summary.bridge_total = int(totals[2])
     finally:
         con.close()
 
+    if not args.in_place:
+        shutil.move(str(build_db), str(target_db))
+
+    print_summary(summary)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
