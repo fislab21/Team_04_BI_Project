@@ -14,3 +14,63 @@ Collection completed.
 Applications collected today: 4
 Total records in CSV: 12
 Saved to: data/raw/reviews/daily_app_statistics.csv
+
+Starting daily statistics collection...
+
+Collecting: Djezzy
+Successfully collected: Djezzy
+Collecting: Ooredoo
+Successfully collected: Ooredoo
+Collecting: Mobilis
+Failed to collect Mobilis: Remote end closed connection without response
+Collecting: MY IDOOM
+Successfully collected: MY IDOOM
+
+Collection completed.
+Applications collected today: 3
+Total records in CSV: 15
+Saved to: data/raw/reviews/daily_app_statistics.csv
+
+Starting daily statistics collection...
+
+Collecting: Djezzy
+Failed to collect Djezzy: The read operation timed out
+Collecting: Ooredoo
+Failed to collect Ooredoo: <urlopen error [Errno -3] Temporary failure in name resolution>
+Collecting: Mobilis
+Failed to collect Mobilis: <urlopen error [Errno -3] Temporary failure in name resolution>
+Collecting: MY IDOOM
+Failed to collect MY IDOOM: <urlopen error [Errno -3] Temporary failure in name resolution>
+No statistics collected.
+
+Starting daily statistics collection...
+
+Collecting: Djezzy
+Successfully collected: Djezzy
+Collecting: Ooredoo
+Successfully collected: Ooredoo
+Collecting: Mobilis
+Successfully collected: Mobilis
+Collecting: MY IDOOM
+Successfully collected: MY IDOOM
+
+Collection completed.
+Applications collected today: 4
+Total records in CSV: 16
+Saved to: data/raw/reviews/daily_app_statistics.csv
+
+Starting daily statistics collection...
+
+Collecting: Djezzy
+Successfully collected: Djezzy
+Collecting: Ooredoo
+Successfully collected: Ooredoo
+Collecting: Mobilis
+Successfully collected: Mobilis
+Collecting: MY IDOOM
+Successfully collected: MY IDOOM
+
+Collection completed.
+Applications collected today: 4
+Total records in CSV: 20
+Saved to: data/raw/reviews/daily_app_statistics.csv
