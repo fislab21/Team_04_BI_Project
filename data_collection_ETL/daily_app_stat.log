@@ -90,3 +90,19 @@ Collection completed.
 Applications collected today: 4
 Total records in CSV: 24
 Saved to: data/raw/reviews/daily_app_statistics.csv
+
+Starting daily statistics collection...
+
+Collecting: Djezzy
+Successfully collected: Djezzy
+Collecting: Ooredoo
+Successfully collected: Ooredoo
+Collecting: Mobilis
+Successfully collected: Mobilis
+Collecting: MY IDOOM
+Successfully collected: MY IDOOM
+
+Collection completed.
+Applications collected today: 4
+Total records in CSV: 28
+Saved to: data/raw/reviews/daily_app_statistics.csv
