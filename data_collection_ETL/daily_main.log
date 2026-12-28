@@ -1,0 +1,76 @@
+Read: reviews_dz.mobilis.mcare.csv (0 reviews)
+Read: reviews_com.algeria.selfcare.app.android.csv (8462 reviews)
+Read: reviews_com.at.dz.csv (1886 reviews)
+Read: reviews_com.djezzy.internet.csv (3862 reviews)
+
+V1 extraction completed.
+Telecom reviews: 14210
+Saved to: data/extracted/v1_reviews_raw.csv
+Reading: reviews_2026-10.jsonl
+Reading: reviews_2026-06.jsonl
+Reading: reviews_2026-08.jsonl
+Reading: reviews_2026-05.jsonl
+Reading: reviews_2026-11.jsonl
+Reading: reviews_2026-09.jsonl
+Reading: reviews_2026-07.jsonl
+
+V2 extraction completed.
+Total Telecom reviews: 7974
+Saved to: data/extracted/v2_reviews_raw.csv
+
+Reviews per application:
+app_id
+com.algeria.selfcare.app.android    4853
+com.djezzy.internet                 2263
+dz.mobilis.mcare                     659
+com.at.dz                            199
+Name: count, dtype: int64
+
+Scraping Djezzy (en)...
+Collected so far: 38
+
+Scraping Djezzy (fr)...
+Collected so far: 96
+
+Scraping Djezzy (ar)...
+Collected so far: 200
+Collected so far: 240
+
+Scraping Ooredoo (en)...
+Collected so far: 94
+
+Scraping Ooredoo (fr)...
+Collected so far: 200
+Collected so far: 247
+
+Scraping Ooredoo (ar)...
+Collected so far: 200
+Collected so far: 400
+Collected so far: 600
+Collected so far: 692
+
+Scraping Mobilis (en)...
+Collected so far: 29
+
+Scraping Mobilis (fr)...
+Collected so far: 110
+
+Scraping Mobilis (ar)...
+Collected so far: 200
+Collected so far: 257
+
+Scraping MY IDOOM (en)...
+Collected so far: 91
+
+Scraping MY IDOOM (fr)...
+Collected so far: 200
+Collected so far: 316
+
+Scraping MY IDOOM (ar)...
+Collected so far: 127
+
+Review scraping completed.
+New reviews collected: 2337
+Total unique reviews saved: 2395
+Output: data/raw/reviews/new_reviews.csv
+Saved 23266 reviews to data/final/final_reviews.csv
